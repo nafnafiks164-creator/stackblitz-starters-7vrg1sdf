@@ -2,9 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { supabase } from '@/app/supabase-client';
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${GEMINI_API_KEY}`;
 
-const SYSTEM_PROMPT = `Ты — эксперт по дизайну интерьеров и подбору отделочных материалов. 
+const SYSTEM_PROMPT = `Ты — эксперт по дизайну интерьеров и подбору отделочных материалов.
 Проанализируй загруженное фото интерьера и определи все видимые материалы и предметы из следующих категорий:
 
 1. Обои
@@ -33,71 +32,70 @@ const SYSTEM_PROMPT = `Ты — эксперт по дизайну интерь�
 
 Если в фото есть несколько объектов одной категории — верни массив.
 Если категория не найдена — не включай её.
-Отвечай ТОЛЬКО валидным JSON, без дополнительного текста.`;
+Отвечай ТОЛЬКО валидным JSON без дополнительного текста.`;
+
+async function callGemini(model: string, mimeType: string, data: string) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_API_KEY}`;
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [{
+        parts: [
+          { text: SYSTEM_PROMPT },
+          { inlineData: { mimeType, data } },
+        ],
+      }],
+      generationConfig: { responseMimeType: 'application/json' },
+    }),
+  });
+  const json = await response.json();
+  return { status: response.status, json };
+}
 
 export async function POST(request: NextRequest) {
   try {
     const { image } = await request.json();
-
     if (!image) {
       return NextResponse.json({ error: 'Нет изображения' }, { status: 400 });
     }
 
-    // 1. Отправляем фото в Gemini
-    const geminiResponse = await fetch(GEMINI_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [
-          {
-            parts: [
-              { text: SYSTEM_PROMPT },
-              {
-                inline_data: {
-                  mime_type: 'image/jpeg',
-                  data: image.split(',')[1], // убираем префикс data:image/jpeg;base64,
-                },
-              },
-            ],
-          },
-        ],
-        generationConfig: {
-          responseMimeType: 'application/json',
-        },
-      }),
-    });
+    const [header, data] = image.split(',');
+    const mimeMatch = header.match(/data:(.*?);/);
+    const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
 
-    const geminiData = await geminiResponse.json();
+    let geminiResult = await callGemini('gemini-1.5-flash', mimeType, data);
+    if (geminiResult.status !== 200) {
+      geminiResult = await callGemini('gemini-2.0-flash', mimeType, data);
+    }
+
+    if (geminiResult.status !== 200) {
+      return NextResponse.json({
+        error: 'Gemini не ответил',
+        debug: geminiResult.json,
+      }, { status: 500 });
+    }
+
     const aiText =
-      geminiData.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+      geminiResult.json?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
 
-    let detectedItems;
+    let detectedItems: any[];
     try {
       detectedItems = JSON.parse(aiText);
-      if (!Array.isArray(detectedItems)) {
-        detectedItems = [detectedItems];
-      }
+      if (!Array.isArray(detectedItems)) detectedItems = [detectedItems];
     } catch {
       detectedItems = [];
     }
 
-    // 2. Ищем товары в Supabase по каждой категории
     const results: any[] = [];
-
     for (const item of detectedItems) {
-      const { data: products, error } = await supabase
+      const { data: products } = await supabase
         .from('products')
         .select('*')
         .eq('category', item.category)
-        .eq('is_active', true)
         .limit(3);
 
-      if (!error && products) {
-        results.push({
-          detected: item,
-          products: products,
-        });
-      }
+      results.push({ detected: item, products: products || [] });
     }
 
     return NextResponse.json({ detectedItems, results });
